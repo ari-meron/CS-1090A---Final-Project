@@ -1,0 +1,176 @@
+\documentclass{article}
+\PassOptionsToPackage{round,authoryear}{natbib}
+\usepackage[preprint]{neurips_2026}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype,amsmath,amsfonts,booktabs,graphicx,enumitem,xcolor}
+\usepackage{xurl}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,urlcolor=blue!50!black,linkcolor=black,citecolor=black}
+\setlist{nosep,leftmargin=1.4em}
+\makeatletter
+\renewcommand{\@noticestring}{CS 1090A / CSCI E-109A Final Project, Fall 2026. Canvas Group 43.}
+\makeatother
+
+\title{SnowPredict: Can Recent Weather Predict\\Skiing Conditions 30 Days Ahead?}
+\author{%
+  Tomer Burstein \And Samah Karim \And Ari Meron \And Segev Rome \AND
+  CS 1090A / CSCI E-109A, Canvas Group 43
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We ask whether recent weather and the time of season can predict a daily ski-conditions index 30 days ahead more accurately than the historical seasonal average for the same resort and date. Using 21 winters of Open-Meteo reanalysis weather for St.\ Anton, Grandvalira and Val di Fassa, we build a daily index modelled on the Ski Climate Index, split the data by whole winters in time order, tune ridge regression and a random forest inside the training winters, and score three unseen test winters once. The random forest lowers mean absolute error by 7\% relative to the seasonal average (0.136 vs.\ 0.146) and by 20\% relative to our linear-regression baseline. The gain comes almost entirely from one resort and from recent snow depth, and the model still rarely warns of bad days, so we see it as a modest improvement on typical days rather than a reliable early warning.
+\end{abstract}
+
+\section{Background and motivation}
+A ski holiday is usually booked weeks in advance, but its value depends on conditions on the day: enough snow on the ground, tolerable wind and temperature, and ideally sunshine. Skiers, tour operators and resorts all commit about a month ahead. Weather forecasts lose most of their skill beyond about two weeks, so in practice people fall back on the historical seasonal average: ``March is usually good at St.\ Anton.'' This matters more as winters become more variable and lower resorts see more snow-poor seasons \citep{steiger2019}. An outlook that beat the seasonal average, even modestly, would help these decisions, and it tests how much the current snowpack tells us about the coming month.
+
+\section{Problem statement}
+\textbf{Question.} Can a model that uses only weather available on the issue date predict a daily ski-conditions index 30 days ahead with lower mean absolute error (MAE) than the historical seasonal average for the same resort and time of year?
+
+\textbf{Unit of observation.} One resort on one issue date $t$ in the November--April season, at three resorts: St.\ Anton (Austria), Grandvalira (Andorra) and Val di Fassa (Italy).
+
+\textbf{Target.} The ski index on the exact calendar date $t+30$ at the same resort and in the same winter. The index runs from 0 (unskiable) to 1 (ideal) and follows the structure of the Ski Climate Index (SCI) of \citet{demiroglu2020}. Four daily criteria are turned into linear ramps that equal 0.5 at the paper's thresholds: snow reliability SR (snow depth, 0.15 to 0.45\,m), sunshine SS (3 to 9\,h), wind WC (maximum gusts, 1 at 30\,km/h falling to 0 at 50\,km/h) and thermal comfort TC (a daytime wet-bulb temperature that scores 1 between $-4$ and $-1$\,$^\circ$C and 0 at $-10$ and $+5$\,$^\circ$C). As in the SCI,
+\[
+\text{AC} = 1-(1-\text{SS})(1-\text{WC})(1-\text{TC}),\qquad
+\text{index} = \big[1-(1-\text{SR})(1-\text{AC})\big]^{0.9}\,(\text{SR}\cdot\text{AC})^{0.1}.
+\]
+Snow dominates: with too little snow the index is exactly 0 however pleasant the weather, and a day with no sun, strong gusts and poor comfort is also 0. Ours is a daily adaptation of the seasonal SCI; the ramp widths are our choice, and it measures weather suitability only.
+
+\textbf{Information available.} We assume weather data arrive with a 7-day delay, so every input ends on day $t-7$. The forecast horizon from the last observed day is therefore 37 days.
+
+\section{Data and exploratory analysis}
+\textbf{Data.} We downloaded daily historical weather from the Open-Meteo archive API \citep{openmeteo}, which serves reanalysis estimates (ERA5 and ERA5-Land, \citealp{hersbach2020,munoz2021}) through its \texttt{best\_match} model. Each resort has one coordinate queried at three elevation bands (for example 1,304, 2,100 and 2,811\,m at St.\ Anton). After cleaning, the table has 34,416 daily rows from November 2005 to November 2026 with no missing values. Every one of the 21 winters from 2005--06 to 2025--26 is complete for every resort and band; the partial 2026--27 winter is dropped.
+
+Three EDA findings shaped the modelling (all computed on training winters only; Figure~\ref{fig:eda}).
+
+\textbf{1. The elevation bands share one snow series.} On 100\% of training dates the three bands report identical snow depth at every resort; only temperature differs (the base is 5--10\,$^\circ$C warmer than the top). Keeping all bands would count nearly the same day three times, so we model the middle band only.
+
+\textbf{2. The index is bimodal and seasonal.} 15.7\% of training days score exactly 0 and 69.3\% score at least 0.95, with few days in between. Zero days are much rarer at St.\ Anton (6.2\%) than at Grandvalira (21.9\%) or Val di Fassa (18.9\%). The index rises from November to a peak in March and falls again in April at Grandvalira and Val di Fassa. A seasonal average is therefore close on most days, and the days that matter are the rare bad ones. We use MAE as the main score, report RMSE (which penalises large misses), and score \emph{poor days} (index below 0.5) separately.
+
+\textbf{3. Winters differ a lot, and resorts do not move together.} A winter's mean index ranges from 0.33 to 0.99 at Grandvalira and from 0.25 to 0.99 at Val di Fassa, but only from 0.77 to 0.99 at St.\ Anton. This year-to-year variation is the only room a model has to beat a fixed seasonal curve, and it is also why we split, tune and report by whole winters.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/eda.pdf}
+\caption{The ski index in the 15 training winters (middle band). Left: daily values are piled at 0 and near 1. Centre: the seasonal cycle by resort. Right: each winter's mean, which varies far more at Grandvalira and Val di Fassa than at St.\ Anton.}
+\label{fig:eda}
+\end{figure}
+
+\section{Methods and models}
+\textbf{Examples and features.} Each example is one resort on one issue date. The inputs are snow depth, mean temperature, snowfall, rain and mean wind speed on day $t-7$; the 7-day mean or total of the first four, ending on $t-7$; the target date's position in the season (a linear term plus a sine and cosine); and the resort (one-hot). The target is joined on the exact date $t+30$ within the same resort and winter, never by shifting rows, and pairs that cross the season boundary are dropped. Notebook assertions check the horizon, the delay and that no target reaches into a later split. This gives 6,222 training, 1,242 validation and 1,245 test examples.
+
+\textbf{Splits.} We split by whole winter in time order: training 2005--06 to 2019--20 (15 winters), validation 2020--21 to 2022--23 (3) and test 2023--24 to 2025--26 (3). All resorts on a date fall in the same split, so neighbouring days and correlated resorts cannot leak between them. Poor targets make up 6.6\% of training, 6.8\% of validation and 11.0\% of test examples, so the test winters are harder than anything the models were tuned on.
+
+\textbf{Benchmarks and baseline.} The reference is \emph{climatology}: the resort's mean index over all fitting-winter days within $\pm$7 calendar days of the target date. We also report the resort-month average, the global mean and persistence (the last available index). Our Milestone~3 baseline is pooled linear regression on standardised inputs; its best variant was one linear model per resort with predictions clipped to $[0,1]$.
+
+\textbf{Candidate models.} We kept the final candidates deliberately simple. \emph{Ridge regression} \citep{hoerl1970} adds an L2 penalty to the linear model, which suits our strongly correlated inputs (current and 7-day snow depth correlate at 0.99). A \emph{random forest} \citep{breiman2001} averages decision trees, so it can learn thresholds and interactions that a linear model cannot (for example, thin snow late in the season at one resort), and its predictions stay within the range of the training targets. Both use scikit-learn \citep{pedregosa2011}; scaling and encoding are fitted on the fitting rows only, inside the pipeline, and every prediction is clipped to $[0,1]$, a rule fixed in Milestone~3 because the index cannot leave that range.
+
+\textbf{Tuning.} Hyperparameters are chosen by expanding-window cross-validation inside the training winters: each of the last five training winters (2015--16 to 2019--20) is scored by a model fitted on all earlier training winters, and the five MAEs are averaged. This mimics forecasting a new winter and keeps later winters out of tuning. For ridge we searched $\alpha\in\{0.1, 1, \dots, 10^5\}$; the best was $\alpha=10^4$ (mean fold MAE 0.144, against 0.146 for climatology). Such a strong penalty shrinks the weather coefficients towards zero, which already suggests that linear weather effects add little. For the forest (300 trees) we searched maximum depth $\in\{4, 8, \text{none}\}$, minimum leaf size $\in\{10, 30, 100\}$ and share of features per split $\in\{0.5, 1.0\}$; the best was depth 8, leaf 30 and half the features (0.132). All 18 forest settings scored between 0.132 and 0.135, so the choice is not fragile.
+
+\textbf{Selection and testing.} Before touching the test winters we fixed the rule: the final model is whichever of ridge and the forest has the lower validation MAE. All models, including the benchmarks, were then refitted on the 18 training and validation winters and scored once on the test winters, with no changes afterwards. Because days within a winter are strongly correlated, we report results by resort and winter rather than row-level confidence intervals.
+
+\section{Results and interpretation}
+\textbf{Validation and selection.} On the validation winters the random forest had the lowest MAE (0.114), 11\% below climatology (0.129) and below the best Milestone~3 model (0.124). Ridge (0.133) did not beat climatology. The forest was therefore selected.
+
+\begin{table}[t]
+\centering\small
+\caption{Validation (fitted on 15 winters) and test (refitted on 18 winters) results. Poor MAE is the MAE on targets below 0.5 (poor days). Skill is the percentage reduction in MAE relative to climatology; negative values are worse than the seasonal average.}
+\label{tab:results}
+\setlength{\tabcolsep}{4.5pt}\begin{tabular}{lccccccc}
+\toprule
+& \multicolumn{2}{c}{Validation} & \multicolumn{5}{c}{Test (2023--24 to 2025--26)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-8}
+Model & MAE & Skill & MAE & RMSE & $R^2$ & Poor MAE & Skill \\
+\midrule
+Climatology $\pm$7 days & 0.129 & 0\% & 0.146 & 0.293 & 0.10 & 0.84 & 0\% \\
+Resort-month average & 0.129 & 0\% & 0.148 & 0.297 & 0.08 & 0.86 & $-2$\% \\
+Persistence & 0.200 & $-55$\% & 0.196 & 0.397 & $-0.65$ & 0.55 & $-34$\% \\
+Linear regression (M3) & 0.138 & $-7$\% & 0.169 & 0.284 & 0.16 & 0.80 & $-16$\% \\
+Per-resort linear (best M3) & 0.124 & 4\% & 0.152 & 0.267 & 0.26 & 0.74 & $-4$\% \\
+Ridge ($\alpha=10^4$) & 0.133 & $-3$\% & 0.161 & 0.298 & 0.07 & 0.86 & $-10$\% \\
+\textbf{Random forest (final)} & \textbf{0.114} & \textbf{11\%} & \textbf{0.136} & \textbf{0.263} & \textbf{0.28} & \textbf{0.71} & \textbf{7\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Test results.} Table~\ref{tab:results} shows the main result. On the three test winters the forest's MAE is 0.136 against 0.146 for climatology, a 7\% reduction, and 20\% below the Milestone~3 baseline (0.169). It also has the lowest RMSE (0.263) and the highest $R^2$ (0.28). It is the only model that beats climatology: the linear baseline, its per-resort variant and ridge all do worse on the test winters, even though the per-resort model beat climatology on validation. A 3-winter validation set is small, which is why we fixed the selection rule in advance.
+
+\textbf{Where the gain comes from.} Almost all of it is at Grandvalira, where the forest's MAE is 0.269 against 0.301 for climatology. At St.\ Anton (0.035 vs.\ 0.034) and Val di Fassa (0.104 vs.\ 0.103) it ties the seasonal average. Across the 9 resort-winters the forest beats climatology in 6, so the gain is not one lucky winter, but 9 correlated blocks are too few to call it statistically reliable. By target month the forest is better from December to February and in April, and climatology is better in March, when conditions are most reliably good. The hardest block is Grandvalira 2023--24, an almost snowless winter, where both are poor (climatology 0.59, forest 0.52).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/test_series.pdf}
+\caption{Test winters: the actual index on each target date (black), climatology (grey, dashed) and the random forest's prediction made 30 days earlier (red). The forest lowers its predictions when a winter starts with little snow (Grandvalira 2023--24) but rarely goes below 0.5, and it cannot anticipate one-day storm drops (St.\ Anton) or the exact date of the spring melt-out.}
+\label{fig:series}
+\end{figure}
+
+\textbf{Error analysis: poor days.} The main failure of the Milestone~3 baseline was that it never predicted a bad day. The forest improves this only partly. Of the 137 poor test days it predicts below 0.5 on just 8 (all at Grandvalira), with 7 false warnings, and its lowest prediction is 0.41. Its poor-day MAE (0.71) is better than climatology's (0.84) and the baseline's (0.80) because it lowers its predictions when recent snow is thin, but not far enough (Figure~\ref{fig:series}). Single-day drops caused by storms are not predictable 30 days ahead from these inputs. Persistence has the lowest poor-day MAE (0.55) because long bad spells continue, but it is far worse on all other days.
+
+\textbf{What the model learned.} We measured grouped permutation importance on the test winters: each group of related inputs is shuffled within resort, and the rise in MAE is averaged over 20 repeats (Figure~\ref{fig:importance}). Grouping matters because inputs within a group are near-duplicates. The forest relies on two things: recent snow depth (MAE rises by 0.034 when shuffled) and the time of season (0.029). Temperature (0.004) and the resort (0.003) matter a little, and snowfall, rain and wind add nothing. The partial-dependence curves are physically sensible: the average prediction rises from about 0.84 with almost no snow on the ground to about 0.92 above roughly 0.7\,m, and falls sharply in the last quarter of the season as spring melt arrives. The forest beats climatology by shifting the seasonal curve when a winter starts with unusually little or much snow, which matters most at Grandvalira, the resort with the most variable snow. It cannot predict new weather events a month away.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/importance.pdf}
+\caption{Top: grouped permutation importance on the test winters (increase in MAE when a group of inputs is shuffled within resort; bars show $\pm$1 SD over 20 repeats). Bottom: partial dependence of the average prediction on the 7-day mean snow depth ending at $t-7$ and on the target date's position in the season.}
+\label{fig:importance}
+\end{figure}
+
+\section{Conclusions and discussion}
+\textbf{What we can claim.} Yes, modestly. A random forest using snow depth and weather from a week before the issue date predicts the ski index 30 days ahead with 7\% lower MAE than the historical seasonal average on three unseen winters, and 20\% lower than our linear baseline. Linear models, with or without a ridge penalty, do not beat the seasonal average. The signal is almost entirely persistence of the snowpack combined with the seasonal cycle.
+
+\textbf{What we cannot claim.} The improvement is concentrated at one resort and is consistent (6 of 9 resort-winters) but not statistically established. The model is not a bad-day alarm: it warns of only 8 of 137 poor days. At a reliably snowy resort such as St.\ Anton, the seasonal average is as good as our model.
+
+\textbf{Limitations.}
+\begin{itemize}
+\item \emph{Retrospective data.} The inputs are reanalysis estimates, not the forecasts or observations a user would actually have had on the issue date, and the 7-day delay is an assumption.
+\item \emph{The index.} It is our own daily adaptation of the SCI; its ramp widths are our choice, it ignores snowmaking and grooming, and it has not been validated against lift openings or skier ratings. Modelled snow depth at Grandvalira is often below the snow threshold even though the resort opens every winter with snowmaking.
+\item \emph{Scope.} One elevation band and one coordinate per resort, three resorts, and three test winters.
+\end{itemize}
+
+\textbf{Future work.} (1) A model aimed at the low end, such as a poor-day classifier or a quantile model, since that is where users need help most; (2) a weekly target, which matches how trips are booked and smooths single-day storms; (3) checking how sensitive the conclusions are to the index's ramp widths; and (4) adding seasonal climate forecasts or large-scale circulation indices, which carry some month-ahead skill that local weather alone does not.
+
+\section{Broader impact}
+\textbf{Who benefits.} Skiers, small tour operators and resorts could all use a month-ahead outlook. Our results suggest the benefit is largest exactly where conditions are least reliable, at snow-poor resorts.
+
+\textbf{Risks.} The main risk is overconfidence. Our model rarely predicts bad days, so a user who trusts it could book into a snowless week; presenting it without its poor-day record would be misleading. Conversely, a widely used pessimistic outlook could cause cancellations that hurt resort towns, even when conditions turn out fine. Because the model learns from past winters, a warming climate can make both the model and the seasonal average biased towards conditions that no longer hold, so the model would need to be refitted regularly and its errors monitored.
+
+\textbf{Wider questions.} The project connects to two open problems. Sub-seasonal prediction, between two weeks and two months ahead, is a known gap between weather forecasts and seasonal outlooks \citep{vitart2018}; our result is a small example of how much of that skill can come from slowly changing surface conditions such as the snowpack. It also bears on climate adaptation of ski tourism \citep{steiger2019}: the resorts where our model helps most are the ones with the most variable snow, which are also the ones most exposed to warming.
+
+\begin{thebibliography}{99}
+\bibitem[Breiman(2001)]{breiman2001}
+L.~Breiman. Random forests. \emph{Machine Learning}, 45(1):5--32, 2001.
+
+\bibitem[Demiroglu et~al.(2020)]{demiroglu2020}
+O.~C. Demiroglu, M.~T. Turp, M.~L. Kurnaz, and B.~Abegg. The Ski Climate Index (SCI): fuzzification and a regional climate modeling application for Turkey. \emph{International Journal of Biometeorology}, 2020. \url{https://doi.org/10.1007/s00484-020-01991-0}.
+
+\bibitem[Hersbach et~al.(2020)]{hersbach2020}
+H.~Hersbach et~al. The ERA5 global reanalysis. \emph{Quarterly Journal of the Royal Meteorological Society}, 146(730):1999--2049, 2020.
+
+\bibitem[Hoerl and Kennard(1970)]{hoerl1970}
+A.~E. Hoerl and R.~W. Kennard. Ridge regression: biased estimation for nonorthogonal problems. \emph{Technometrics}, 12(1):55--67, 1970.
+
+\bibitem[Mu{\~n}oz-Sabater et~al.(2021)]{munoz2021}
+J.~Mu{\~n}oz-Sabater et~al. ERA5-Land: a state-of-the-art global reanalysis dataset for land applications. \emph{Earth System Science Data}, 13(9):4349--4383, 2021.
+
+\bibitem[Pedregosa et~al.(2011)]{pedregosa2011}
+F.~Pedregosa et~al. Scikit-learn: machine learning in Python. \emph{Journal of Machine Learning Research}, 12:2825--2830, 2011.
+
+\bibitem[Steiger et~al.(2019)]{steiger2019}
+R.~Steiger, D.~Scott, B.~Abegg, M.~Pons, and C.~Aall. A critical review of climate change risk for ski tourism. \emph{Current Issues in Tourism}, 22(11):1343--1379, 2019.
+
+\bibitem[Vitart and Robertson(2018)]{vitart2018}
+F.~Vitart and A.~W. Robertson. The sub-seasonal to seasonal prediction project (S2S) and the prediction of extreme events. \emph{npj Climate and Atmospheric Science}, 1:3, 2018.
+
+\bibitem[Zippenfenig(2023)]{openmeteo}
+P.~Zippenfenig. Open-Meteo.com Weather API [computer software]. Zenodo, 2023. \url{https://doi.org/10.5281/zenodo.7970649}. Historical Weather API: \url{https://open-meteo.com/en/docs/historical-weather-api}. Data licensed under CC BY 4.0.
+\end{thebibliography}
+
+\textbf{Software.} Python 3.11 with NumPy, pandas, scikit-learn and Matplotlib. Package versions are listed in the \texttt{requirements.txt} file.
+
+\textbf{Generative-AI assistance.} We used Anthropic's Claude (via Claude Code) to help write and debug the data-processing and modelling code, to build the slides, and to draft and edit parts of this report. All modelling decisions, results and text were reviewed and checked by the group, and the results in this report are produced by the submitted notebook.
+
+\end{document}
